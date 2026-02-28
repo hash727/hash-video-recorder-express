@@ -7,7 +7,7 @@ const http = require('http')
 const { Readable } = require('stream')
 const cors = require('cors')
 const { default: axios } = require('axios')
-const {S3Client, PutObjectCommand} = require('@aws-sdk/client-s3')
+const {S3Client, PutObjectCommand, DeleteObjectCommand, HeadObjectCommand} = require('@aws-sdk/client-s3')
 const OpenAI = require('openai')
 
 const dotenv = require('dotenv')
@@ -31,8 +31,9 @@ app.use(cors())
 
 const io = new Server(server, {
     cors: {
-        origin: process.env.ELECTRON_HOST,
-        methods: ['GET', 'POST']
+        origin: [process.env.ELECTRON_HOST, 'http://localhost:3000'],
+        methods: ['GET', 'POST'],
+        credentials: true
     },
 })
 
@@ -76,13 +77,28 @@ io.on('connection', (socket) => {
 
     socket.on('process-video', async (data) => {
         console.log('🟢Processing video.... 🟢', data)
+
+        // check if data.userId is available
+        if(!data.userId || data.userId === 'undefined'){
+            return console.log("🔴 Error: userId (prisma user id) is missing in socket activity ")
+        }
+        try{
+
+        
         recordedChunks = []
         fs.readFile('temp_upload/'+ data.filename, async (error, file) => {
-            const processing = await axios.post(
-                `${process.env.NEXT_API_HOST}recording/${data.userId}/processing`,
-                { filename: data.filename }
-            )
-            if(processing.data.status !== 200) return console.log("🔴 Something went wrong with creating the processing file", error)
+            // try{
+                
+                const processing = await axios.post(
+                    `${process.env.NEXT_API_HOST}recording/${data.userId}/processing`,
+                    { filename: data.filename }
+                )
+                if(processing.data.status !== 200) return console.log("🔴 Something went wrong with creating the processing file", error)
+            // } catch(error){
+            //     console.error("🔴 Next.js API failed, but I'm staying alive!");
+            //     console.log(error.response?.data); // See the Prisma error here
+            //     return; // Stop processing this video, but don't crash the server
+            // }
             
             const Key = data.filename
             const Bucket = process.env.BUCKET_NAME
@@ -167,24 +183,102 @@ io.on('connection', (socket) => {
                         }
                     })
                 }
-                const stopProcessing = await axios.post(
-                    `${process.env.NEXT_API_HOST}recording/${data.userId}/complete`,
-                    { filename: data.filename }
-                )
-                if(stopProcessing.data.status !== 200){
-                    console.log('🔴 Error: Something went wrong when stopping the process and trying to complete the processing')
-
+                try{
+                    const stopProcessing = await axios.post(
+                        `${process.env.NEXT_API_HOST}recording/${data.userId}/complete`,
+                        { filename: data.filename }
+                    )
+                    
+                        
                     if(stopProcessing.status === 200){
+
+                        // intimating frontend to stop processing after completion
+                        socket.emit('video-processed', { success: true })
+
+                        
                         fs.unlink('temp_upload/'+data.filename, (err) => {
-                            if(!err) console.log(data.filename + " " + '🟢 deleted successfully')
-                        })
+                            if(!err) console.log(data.filename + " " + '🟢 deleted successfully from local temp folder')
+                            })
                     }
-                } 
+                    
+                } catch(error) {
+                    console.error("🔴 Next.js 'Complete' API failed:");
+                    // This line prevents the "triggerUncaughtException" crash
+                    console.error(error.response?.data || error.message);
+                }
  
             } else {
                 console.log('🔴 Error: Upload Failes! process aborted')
             }
         })
+
+        } catch (error){
+            console.error("🔴 Next.js API failed:", error.response?.data || error.message)
+        }
+    })
+
+    // for delete
+    socket.on('delete-video', async (data) => {
+        console.log('🗑️ Verifying and deleting :', data.filename, data.videoId, data.userId);
+
+        try{
+            const s3Key = data.filename.replace(/^\/+/,'');
+            // verify file exists in S3
+            const headParams = {
+                Bucket: process.env.BUCKET_NAME,
+                Key: s3Key,
+            };
+
+            try{
+                await s3.send( new HeadObjectCommand(headParams));
+                console.log('🔍 File verified in S3.')
+            } catch (headError) {
+                if(headError.name == 'NotFound' || headError.$metadata?.httpStatusCode === 404) {
+                    console.warn('⚠️ File not found in S3, proceeding to DB cleanup only.');
+                    // You might still want to delete from DB if S3 is out of sync
+
+                } else {
+                    throw headError; // Rethrow other AWS errors
+                }
+            }
+        
+
+        try {
+            // Delete from Amazon S3
+            const deleteCommand = new DeleteObjectCommand({
+                Bucket: process.env.BUCKET_NAME,
+                Key: data.filename,
+            });
+
+            await s3.send(deleteCommand)
+            console.log(`✅ Deleted ${s3Key} from S3`)
+
+            // Update Database via Next.js API
+            const dbResponse = await axios.delete(
+                `${process.env.NEXT_API_HOST}recording/${data.userId}/delete`,
+                { data: {
+                    videoId: data.videoId,
+                    userId: data.userId
+                }}
+            );
+
+            if(dbResponse.data.status === 200){
+                socket.emit('video-deleted', { success: true, filename: data.filename, videoId: data.videoId, userId: data.userId})
+            } else {
+                console.error('🔴 Database deletion failed:', dbResponse.data.message)
+            }
+        } 
+        catch (error) {
+            console.error('🔴 Error during deletion:', error.message);
+            socket.emit('video-deleted', { success: false, error: error.message });
+        }
+        } catch (error) {
+            console.error('🔴 Deletion failed:', error.message);
+            socket.emit('video-deleted', {
+                success: false,
+                error: error.message || 'Failed to complete deletion'
+            })
+        }
     })
 
     socket.on('disconnect', async (data) => {
